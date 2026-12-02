@@ -105,8 +105,64 @@ export async function newCtx(browser: Browser, vp: { width: number; height: numb
     await ctx.route((u) => CONSENT_HOSTS.test(u.hostname), (r) => r.abort()).catch(() => {});
     await ctx.addInitScript(`(() => { const add = () => { if (!document.head) return requestAnimationFrame(add); const s = document.createElement('style'); s.setAttribute('data-1to1','consent'); s.textContent = ${JSON.stringify(CONSENT_CSS)}; document.head.appendChild(s); }; add(); })()`).catch(() => {});
   }
+  if (process.env.ONETOONE_NO_SCROLLER_SHIM !== '1') await ctx.addInitScript(SCROLLER_SHIM).catch(() => {});
   return ctx;
 }
+
+
+/**
+ * Inner-scroller shim. Some sites lock the document at 100vh and scroll an inner element
+ * (an app shell `overflow:auto` div, often a smooth-scroll wrapper). Every rig speaks window
+ * scroll (scrollTo / scrollY / scrollHeight), so when the document itself cannot scroll and an
+ * inner element can, those globals are redirected to that element. Both sides of the gate (the
+ * reference and the build) go through the same shim, so they are measured identically.
+ * ONETOONE_NO_SCROLLER_SHIM=1 turns it off.
+ */
+export const SCROLLER_SHIM = `(() => {
+  if (window.__1to1Shim) return; window.__1to1Shim = true;
+  const de = () => document.documentElement;
+  const nat = {
+    sy: Object.getOwnPropertyDescriptor(window, 'scrollY') || Object.getOwnPropertyDescriptor(Window.prototype, 'scrollY'),
+    po: Object.getOwnPropertyDescriptor(window, 'pageYOffset') || Object.getOwnPropertyDescriptor(Window.prototype, 'pageYOffset'),
+    sh: Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight'),
+    st: window.scrollTo.bind(window), sb: window.scrollBy.bind(window), sc: window.scroll.bind(window),
+  };
+  let cached = null, cachedAt = 0;
+  const find = () => {
+    const now = performance.now();
+    if (cached && cached.isConnected && now - cachedAt < 500) return cached;
+    cachedAt = now; cached = null;
+    const docSH = nat.sh.get.call(de());
+    if (docSH > innerHeight + 5) return null;
+    let best = null, bestH = 0;
+    for (const el of document.querySelectorAll('body *')) {
+      if (el.clientHeight < innerHeight * 0.8) continue;
+      const sh = nat.sh.get.call(el);
+      if (sh < el.clientHeight + 100 || sh <= bestH) continue;
+      const oy = getComputedStyle(el).overflowY;
+      if (oy === 'visible' || oy === 'clip') continue;
+      best = el; bestH = sh;
+    }
+    if (best) { for (const o of document.querySelectorAll('[data-1to1-scroller]')) if (o !== best) o.removeAttribute('data-1to1-scroller'); best.setAttribute('data-1to1-scroller', ''); }
+    cached = best; return best;
+  };
+  window.__1to1Scroller = find;
+  const y = () => { const s = find(); return s ? s.scrollTop : nat.sy.get.call(window); };
+  Object.defineProperty(window, 'scrollY', { configurable: true, get: y });
+  Object.defineProperty(window, 'pageYOffset', { configurable: true, get: y });
+  const sh = function () { const s = find(); return s ? Math.max(nat.sh.get.call(this), nat.sh.get.call(s)) : nat.sh.get.call(this); };
+  const patchSH = () => { if (!document.body) return requestAnimationFrame(patchSH); Object.defineProperty(de(), 'scrollHeight', { configurable: true, get: sh }); Object.defineProperty(document.body, 'scrollHeight', { configurable: true, get: sh }); };
+  patchSH();
+  const to = (fallback) => function (a, b) {
+    const s = find(); if (!s) return fallback(a, b);
+    const top = typeof a === 'object' && a ? a.top : b;
+    if (top == null) return;
+    s.scrollTop = top;
+    s.dispatchEvent(new Event('scroll'));
+  };
+  window.scrollTo = to(nat.st); window.scroll = to(nat.sc);
+  window.scrollBy = function (a, b) { const s = find(); if (!s) return nat.sb(a, b); const d = typeof a === 'object' && a ? (a.top || 0) : (b || 0); s.scrollTop += d; };
+})()`;
 
 /** Interstitials that ask a person to prove they are human. The rig never answers them; it waits for the person. */
 const HUMAN_CHECK = /checking your browser|verify you are human|are you a robot|just a moment|security check|attention required/i;
@@ -165,7 +221,7 @@ export const UNREVEALED_JS = `(() => {
 export async function revealPass(page: Page, useWheel: boolean, step = 250, waitMs = 120) {
   let y = 0;
   let steps = 0;
-  if (useWheel) await page.mouse.move(10, 10);
+  if (useWheel) { const vp = page.viewportSize(); await page.mouse.move((vp?.width ?? 800) / 2, (vp?.height ?? 600) / 2); }
   while (true) {
     const docH = await page.evaluate(() => document.documentElement.scrollHeight);
     if (y > docH) break;
@@ -254,7 +310,7 @@ export async function stitchFullPage(page: Page, vpW: number, vpH: number, file:
   for (let y = 0; y < docH; y += vpH) {
     await page.evaluate((yy) => window.scrollTo(0, yy), y);
     if (opts.wheelNudge) {
-      await page.mouse.move(vpW / 2, 10);
+      await page.mouse.move(vpW / 2, vpH / 2);
       await page.mouse.wheel(0, 1);
     }
     await page.waitForTimeout(y === 0 ? Math.max(400, wait) : wait);
@@ -357,6 +413,7 @@ export const SECTIONS_JS = `(() => {
   const SKIP = new Set(['SCRIPT','STYLE','LINK','NOSCRIPT','TEMPLATE']);
   const blockOk = (el) => {
     if (SKIP.has(el.tagName) || el.namespaceURI === 'http://www.w3.org/2000/svg') return false;
+    if (el.hasAttribute('data-1to1-scroller') || el.querySelector('[data-1to1-scroller]')) return false;
     const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden' || cs.position === 'fixed') return false;
     const r = el.getBoundingClientRect(); return r.width >= 200 && r.height >= 100 && r.height <= docH * 0.9;
   };
